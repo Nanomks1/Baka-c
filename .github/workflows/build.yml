@@ -6,6 +6,13 @@ on:
       bakasu_ref:
         description: BakaSU branch or tag
         default: main
+      susfs:
+        description: Add SUSFS
+        type: boolean
+        default: true
+      susfs_ref:
+        description: SUSFS patch repo branch or commit
+        default: mainline
 
 permissions:
   contents: write
@@ -31,6 +38,8 @@ jobs:
       - name: Build kernel
         env:
           BAKASU_REF: ${{ inputs.bakasu_ref }}
+          SUSFS: ${{ inputs.susfs }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: python3 build.py
 
       - name: Publish release
