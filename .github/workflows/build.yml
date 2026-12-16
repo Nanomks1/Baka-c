@@ -6,9 +6,6 @@ on:
       bakasu_ref:
         description: BakaSU branch or tag
         default: main
-      clang_url:
-        description: AOSP clang archive
-        default: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784d.tar.gz
 
 permissions:
   contents: write
@@ -28,8 +25,7 @@ jobs:
 
       - name: Download clang
         run: |
-          mkdir clang
-          curl -fL "${{ inputs.clang_url }}" | tar -xz -C clang
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b clang
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
 
       - name: Build kernel
