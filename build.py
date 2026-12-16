@@ -141,16 +141,79 @@ def patch_reboot(t):
 """)
 
 
+FDINFO_HELPERS = """static inline void susfs_fdinfo_ids(struct file *file, int *mnt_id, unsigned long *ino)
+{
+	struct mount *mnt = real_mount(file->f_path.mnt);
+
+	*mnt_id = mnt->mnt_id;
+	*ino = file_inode(file)->i_ino;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+	if (susfs_is_current_app_uid()) {
+		struct inode *inode = file_inode(file);
+		bool is_fuse = false;
+
+		if (susfs_is_inode_sus_kstat(inode, &is_fuse)) {
+			susfs_sus_kstat_spoof_proc_fd_seq_show(mnt_id, ino, inode->i_sb->s_dev);
+			return;
+		}
+	}
+#endif
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (likely(susfs_is_current_proc_umounted()) && mnt->mnt_id >= DEFAULT_KSU_MNT_ID)
+		*mnt_id = susfs_get_non_sus_mnt_id_from_mnt(mnt);
+#endif
+}
+
+static inline int susfs_fdinfo_mnt_id(struct file *file)
+{
+	int mnt_id;
+	unsigned long ino;
+
+	susfs_fdinfo_ids(file, &mnt_id, &ino);
+	return mnt_id;
+}
+
+static inline unsigned long susfs_fdinfo_ino(struct file *file)
+{
+	int mnt_id;
+	unsigned long ino;
+
+	susfs_fdinfo_ids(file, &mnt_id, &ino);
+	return ino;
+}
+
+"""
+
+
+def fix_fdinfo(t):
+    def fn(b):
+        b = must(r"real_mount\(file->f_path\.mnt\)->mnt_id", "susfs_fdinfo_mnt_id(file)",
+                 b, "fdinfo mnt_id")
+        b = b.replace("file_inode(file)->i_ino", "susfs_fdinfo_ino(file)")
+        print(b)
+        return b
+
+    t = body(t, r"static int seq_show\(struct seq_file", fn, "fdinfo seq_show")
+    return must(r"(?=static int seq_show\(struct seq_file)", lambda m: FDINFO_HELPERS, t, "fdinfo helpers")
+
+
 def add_susfs(k):
     repo = ROOT / "nongki"
     run("git", "clone", "--filter=blob:none",
         "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd", repo)
     run("git", "checkout", os.environ.get("SUSFS_REF") or "mainline", cwd=repo)
     patch = repo / "Patches/Patch/susfs_patch_to_5.4.patch"
-    if sp.run(["patch", "-p1", "--forward", "--fuzz=3", "-i", str(patch)], cwd=k).returncode:
-        for rej in k.rglob("*.rej"):
+    before = set(k.rglob("*.rej"))
+    code = sp.run(["patch", "-p1", "--forward", "--fuzz=3", "-i", str(patch)], cwd=k).returncode
+    rejects = sorted(set(k.rglob("*.rej")) - before)
+    # fs/proc/fd.c differs on this kernel: its rejected hunk is applied by fix_fdinfo().
+    other = [r for r in rejects if r.relative_to(k).as_posix() != "fs/proc/fd.c.rej"]
+    if code > 1 or other:
+        for rej in other:
             print(f"----- {rej.relative_to(k)}\n{rej.read_text(errors='replace')[:3000]}")
         raise SystemExit("SUSFS PATCH FAILED")
+    if rejects:
+        edit(k / "fs/proc/fd.c", fix_fdinfo)
     run("bash", repo / "Patches/susfs_inline_hook_patches.sh", cwd=k)
     for f in ("fs/susfs.c", "include/linux/susfs.h"):
         if not (k / f).is_file():
