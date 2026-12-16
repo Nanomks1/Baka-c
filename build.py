@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LineageOS 24 oscar kernel + BakaSU (manual hooks), packed as AnyKernel3."""
+"""LineageOS 24 oscar kernel + BakaSU (+ optional SUSFS), packed as AnyKernel3."""
 import json, os, re, shutil, subprocess as sp
 from pathlib import Path
 
@@ -141,6 +141,27 @@ def patch_reboot(t):
 """)
 
 
+def add_susfs(k):
+    repo = ROOT / "nongki"
+    run("git", "clone", "--filter=blob:none",
+        "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd", repo)
+    run("git", "checkout", os.environ.get("SUSFS_REF") or "mainline", cwd=repo)
+    patch = repo / "Patches/Patch/susfs_patch_to_5.4.patch"
+    if sp.run(["patch", "-p1", "--forward", "--fuzz=3", "-i", str(patch)], cwd=k).returncode:
+        for rej in k.rglob("*.rej"):
+            print(f"----- {rej.relative_to(k)}\n{rej.read_text(errors='replace')[:3000]}")
+        raise SystemExit("SUSFS PATCH FAILED")
+    run("bash", repo / "Patches/susfs_inline_hook_patches.sh", cwd=k)
+    for f in ("fs/susfs.c", "include/linux/susfs.h"):
+        if not (k / f).is_file():
+            raise SystemExit(f"{f} missing after SUSFS patch")
+    return head(repo)
+
+
+def head(repo):
+    return sp.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=repo, text=True).strip()
+
+
 ANYKERNEL = """properties() { '
 kernel.string=oscar LineageOS 24 + BakaSU
 do.devicecheck=1
@@ -174,7 +195,7 @@ def main():
         raise SystemExit("Could not read kernel source/config from BoardConfig.mk")
     k = AOSP / src
 
-    commit = sp.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=k, text=True).strip()
+    commit = head(k)
     (k / ".scmversion").write_text(f"-g{commit}")
 
     ksu = ROOT / "bakasu"
@@ -185,10 +206,15 @@ def main():
     edit(k / "drivers/Kconfig", lambda t: must(
         r"endmenu", 'source "drivers/kernelsu/Kconfig"\nendmenu', t, "Kconfig"))
 
-    edit(k / "fs/stat.c", patch_stat)
-    edit(k / "fs/exec.c", patch_exec)
-    edit(k / "fs/open.c", patch_open)
-    edit(k / "kernel/reboot.c", patch_reboot)
+    susfs = os.environ.get("SUSFS") != "false"
+    susfs_commit = None
+    if susfs:
+        susfs_commit = add_susfs(k)
+    else:
+        edit(k / "fs/stat.c", patch_stat)
+        edit(k / "fs/exec.c", patch_exec)
+        edit(k / "fs/open.c", patch_open)
+        edit(k / "kernel/reboot.c", patch_reboot)
 
     make = ["make", f"-j{os.cpu_count()}", "O=out", "ARCH=arm64", "LLVM=1", "LLVM_IAS=1",
             "CLANG_TRIPLE=aarch64-linux-gnu-", "CROSS_COMPILE=aarch64-linux-gnu-",
@@ -200,15 +226,23 @@ def main():
     if configs[1:]:
         run("env", "ARCH=arm64", "scripts/kconfig/merge_config.sh", "-m", "-O", "out", "out/.config",
             *[f"arch/arm64/configs/{c}" for c in configs[1:]], cwd=k)
+    if susfs:
+        options = ["CONFIG_KSU=y", "CONFIG_KSU_SUSFS=y",
+                   "# CONFIG_KSU_MANUAL_HOOK is not set", "# CONFIG_KSU_TRACEPOINT_HOOK is not set"]
+        needed = ("CONFIG_KSU=y", "CONFIG_KSU_SUSFS=y")
+    else:
+        options = ["CONFIG_KSU=y", "CONFIG_KSU_MANUAL_HOOK=y",
+                   "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y",
+                   "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y",
+                   "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y",
+                   "# CONFIG_KSU_SUSFS is not set"]
+        needed = ("CONFIG_KSU=y", "CONFIG_KSU_MANUAL_HOOK=y")
+    options += ["CONFIG_KALLSYMS=y", "CONFIG_KALLSYMS_ALL=y"]
     with open(k / "out/.config", "a") as f:
-        f.write("\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n"
-                "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y\n"
-                "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y\n"
-                "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y\n"
-                "# CONFIG_KSU_SUSFS is not set\nCONFIG_KALLSYMS=y\nCONFIG_KALLSYMS_ALL=y\n")
+        f.write("\n" + "\n".join(options) + "\n")
     run(*make, "olddefconfig", cwd=k)
-    final = (k / "out/.config").read_text()
-    for need in ("CONFIG_KSU=y", "CONFIG_KSU_MANUAL_HOOK=y"):
+    final = (k / "out/.config").read_text().splitlines()
+    for need in needed:
         if need not in final:
             raise SystemExit(f"{need} was dropped from .config")
     run(*make, "Image", cwd=k)
@@ -218,9 +252,12 @@ def main():
     shutil.rmtree(ak / ".git")
     (ak / "anykernel.sh").write_text(ANYKERNEL)
     shutil.copy(k / "out/arch/arm64/boot/Image", ak / "Image")
-    name = f"oscar-los24-bakasu-{commit}"
+    name = f"oscar-los24-bakasu{'-susfs' if susfs else ''}-{commit}"
     shutil.make_archive(str(ROOT / name), "zip", ak)
-    (ROOT / "notes.txt").write_text(f"LineageOS kernel commit: {commit}\n")
+    notes = f"LineageOS kernel commit: {commit}\nBakaSU commit: {head(ksu)}\n"
+    if susfs:
+        notes += f"SUSFS patches commit: {susfs_commit}\n"
+    (ROOT / "notes.txt").write_text(notes)
 
 
 if __name__ == "__main__":
