@@ -3,16 +3,18 @@ name: Build oscar BakaSU kernel
 on:
   workflow_dispatch:
     inputs:
+      kernel_ref:
+        description: Kernel commit from build-manifest.xml (empty = latest)
+        default: ""
       bakasu_ref:
-        description: BakaSU branch or tag
-        default: main
-      susfs:
-        description: Add SUSFS
-        type: boolean
-        default: true
+        description: BakaSU commit (empty = locked version)
+        default: ""
       susfs_ref:
-        description: SUSFS patch repo branch or commit
-        default: mainline
+        description: SUSFS patches commit (empty = locked version)
+        default: ""
+  schedule:
+    # Every Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: write
@@ -21,6 +23,11 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
+    # Builds both, so a plain zip is there if SUSFS breaks.
+    strategy:
+      fail-fast: false
+      matrix:
+        susfs: [true, false]
     steps:
       - uses: actions/checkout@v4
 
@@ -37,12 +44,15 @@ jobs:
 
       - name: Build kernel
         env:
+          KERNEL_REF: ${{ inputs.kernel_ref }}
           BAKASU_REF: ${{ inputs.bakasu_ref }}
-          SUSFS: ${{ inputs.susfs }}
           SUSFS_REF: ${{ inputs.susfs_ref }}
+          SUSFS: ${{ matrix.susfs }}
         run: python3 build.py
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "build-${{ github.run_number }}" oscar-*.zip --notes-file notes.txt
+        run: |
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}-susfs-${{ matrix.susfs }}" \
+            oscar-*.zip --notes-file notes.txt
