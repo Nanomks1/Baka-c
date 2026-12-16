@@ -7,6 +7,9 @@ ROOT = Path.cwd()
 AOSP = ROOT / "android"
 BRANCH = "lineage-24.0"
 DEVICE = "device/realme/oscar"
+# Locked versions: BakaSU and SUSFS are taken as they were at this moment.
+AS_OF = "2026-12-16T22:57:00Z"
+ANYKERNEL_REF = "41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
 
 
 def run(*cmd, cwd=None):
@@ -17,6 +20,12 @@ def run(*cmd, cwd=None):
 def clone(url, dest, *extra):
     if not dest.exists():
         run("git", "clone", "--depth=1", *extra, url, dest)
+
+
+def pin(repo, ref):
+    ref = ref or sp.check_output(
+        ["git", "rev-list", "-1", f"--before={AS_OF}", "HEAD"], cwd=repo, text=True).strip()
+    run("git", "checkout", "-q", ref, cwd=repo)
 
 
 def fetch(repo, path):
@@ -201,7 +210,7 @@ def add_susfs(k):
     repo = ROOT / "nongki"
     run("git", "clone", "--filter=blob:none",
         "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd", repo)
-    run("git", "checkout", os.environ.get("SUSFS_REF") or "mainline", cwd=repo)
+    pin(repo, os.environ.get("SUSFS_REF"))
     patch = repo / "Patches/Patch/susfs_patch_to_5.4.patch"
     before = set(k.rglob("*.rej"))
     code = sp.run(["patch", "-p1", "--forward", "--fuzz=3", "-i", str(patch)], cwd=k).returncode
@@ -258,12 +267,15 @@ def main():
         raise SystemExit("Could not read kernel source/config from BoardConfig.mk")
     k = AOSP / src
 
+    if os.environ.get("KERNEL_REF"):
+        run("git", "fetch", "--depth=1", "origin", os.environ["KERNEL_REF"], cwd=k)
+        run("git", "checkout", "-q", "FETCH_HEAD", cwd=k)
     commit = head(k)
     (k / ".scmversion").write_text(f"-g{commit}")
 
     ksu = ROOT / "bakasu"
-    run("git", "clone", "--filter=blob:none", "-b", os.environ.get("BAKASU_REF") or "main",
-        "https://github.com/Baka-SU/BakaSU", ksu)
+    run("git", "clone", "--filter=blob:none", "https://github.com/Baka-SU/BakaSU", ksu)
+    pin(ksu, os.environ.get("BAKASU_REF"))
     os.symlink(ksu / "kernel", k / "drivers/kernelsu")
     edit(k / "drivers/Makefile", lambda t: t + "\nobj-$(CONFIG_KSU) += kernelsu/\n")
     edit(k / "drivers/Kconfig", lambda t: must(
@@ -309,9 +321,14 @@ def main():
         if need not in final:
             raise SystemExit(f"{need} was dropped from .config")
     run(*make, "Image", cwd=k)
+    release = (k / "out/include/config/kernel.release").read_text().strip()
+    print("Kernel release:", release)
+    if not release.endswith(f"-g{commit}"):
+        raise SystemExit("Kernel version string does not match the source commit")
 
     ak = ROOT / "ak3"
-    clone("https://github.com/osm0sis/AnyKernel3", ak)
+    run("git", "clone", "--filter=blob:none", "https://github.com/osm0sis/AnyKernel3", ak)
+    run("git", "checkout", "-q", ANYKERNEL_REF, cwd=ak)
     shutil.rmtree(ak / ".git")
     (ak / "anykernel.sh").write_text(ANYKERNEL)
     shutil.copy(k / "out/arch/arm64/boot/Image", ak / "Image")
